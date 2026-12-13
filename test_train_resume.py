@@ -195,6 +195,7 @@ def main() -> int:
         preserved_lr = preserved_ckpt["optimizer_state_dict"][
             "param_groups"
         ][0]["lr"]
+        preserved_base = preserved_ckpt["training_config"]["learning_rate"]
 
         lr_override_out = tmp_path / "lr_override.pt"
         train_module.train(
@@ -208,10 +209,26 @@ def main() -> int:
         override_lr = override_ckpt["optimizer_state_dict"][
             "param_groups"
         ][0]["lr"]
+        override_base = override_ckpt["training_config"]["learning_rate"]
+        # Under the LR schedule the optimizer's live LR after the last
+        # resumed step (iteration 2 of target 3, the cosine midpoint)
+        # is the scheduled value for that iteration — while the BASE
+        # learning rate is what must be preserved/overridden.
+        expected_preserved = train_module.get_learning_rate(
+            2, TrainingConfig(learning_rate=0.001), 3
+        )
+        expected_override = train_module.get_learning_rate(
+            2, TrainingConfig(learning_rate=0.0003), 3
+        )
         check(
-            "6. Checkpoint LR preserved; explicit LR overrides it",
-            preserved_lr == 0.001 and override_lr == 0.0003,
-            f"preserved={preserved_lr}, overridden={override_lr}",
+            "6. Checkpoint BASE LR preserved; explicit LR overrides it",
+            preserved_base == 0.001
+            and override_base == 0.0003
+            and abs(preserved_lr - expected_preserved) < 1e-12
+            and abs(override_lr - expected_override) < 1e-12,
+            f"base preserved={preserved_base} (live scheduled LR "
+            f"{preserved_lr:.6f}), base overridden={override_base} "
+            f"(live {override_lr:.6f})",
         )
 
         # --- 7. Error cases --------------------------------------------------------------

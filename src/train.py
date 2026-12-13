@@ -36,6 +36,12 @@ How this module reuses the existing components (nothing is rewritten):
   * Each iteration: draw a training batch, forward the inputs,
     compute cross-entropy between the raw logits and the shifted
     targets, zero gradients, backpropagate, and step the optimizer.
+    The learning rate follows a deterministic schedule computed from
+    the ABSOLUTE iteration and total target (linear warmup over the
+    first warmup_fraction of steps, then cosine decay to
+    min_learning_rate) — see get_learning_rate(). Because it depends
+    only on absolute iteration, resumed runs automatically continue
+    at the correct point of the curve.
   * Periodically (and at the start/end) the average train/validation
     loss is estimated over several batches in eval mode under
     ``torch.no_grad()`` — no computation graph is stored, so
@@ -49,6 +55,7 @@ FP32 throughout (no mixed precision yet), per the project plan.
 """
 
 import argparse
+import math
 import shutil
 import time
 from pathlib import Path
@@ -111,6 +118,152 @@ def calculate_loss(
     return loss
 
 
+def _validate_schedule_values(config: TrainingConfig) -> None:
+    """Raise ValueError on unusable schedule settings.
+
+    Mirrors the schedule checks in TrainingConfig.validate() so that
+    get_learning_rate() is also safe when called standalone (e.g. in
+    tests) with a hand-built config.
+    """
+    if config.learning_rate <= 0:
+        raise ValueError(
+            f"learning_rate (base LR) must be positive, got "
+            f"{config.learning_rate}."
+        )
+    if config.min_learning_rate <= 0:
+        raise ValueError(
+            f"min_learning_rate must be positive, got "
+            f"{config.min_learning_rate}."
+        )
+    if config.min_learning_rate > config.learning_rate:
+        raise ValueError(
+            f"min_learning_rate ({config.min_learning_rate}) must be "
+            f"<= learning_rate/base ({config.learning_rate})."
+        )
+    if not 0.0 <= config.warmup_fraction < 1.0:
+        raise ValueError(
+            f"warmup_fraction must be in [0.0, 1.0), got "
+            f"{config.warmup_fraction}."
+        )
+
+
+def calculate_warmup_iterations(
+    total_iterations: int, config: TrainingConfig
+) -> int:
+    """Number of warmup iterations for a run of `total_iterations`.
+
+    Warmup length = max(1, int(total * warmup_fraction)), capped at
+    the total itself — so even a 1- or 2-iteration smoke run gets a
+    well-defined (if trivial) schedule instead of a zero/overflow
+    warmup. Returns 0 when warmup_fraction is 0 (no warmup phase).
+    """
+    _validate_schedule_values(config)
+    if total_iterations < 0:
+        raise ValueError(
+            f"total_iterations must be >= 0, got {total_iterations}."
+        )
+    if total_iterations == 0 or config.warmup_fraction == 0:
+        return 0
+    return min(
+        total_iterations,
+        max(1, int(total_iterations * config.warmup_fraction)),
+    )
+
+
+def get_learning_rate(
+    iteration: int,
+    config: TrainingConfig,
+    total_iterations: int | None = None,
+) -> float:
+    """Learning rate for an absolute training iteration.
+
+    The schedule is a deterministic function of the ABSOLUTE iteration
+    and the TOTAL target iteration count — it has no internal state,
+    which is exactly why resuming works: iteration 3000 of a
+    10000-iteration target always maps to the same LR whether the run
+    is fresh, resumed, or uninterrupted.
+
+    Formula (base = config.learning_rate,
+    floor = config.min_learning_rate, W = warmup iterations,
+    T = total target iterations):
+
+      * Warmup (iteration < W):  lr grows linearly from just above
+        the floor toward the base:
+            lr = floor + (base - floor) * (iteration + 1) / W
+        (the +1 means the first step already moves a little, the
+        last warmup step lands exactly on `base`, and the LR never
+        dips below the configured minimum at any point.)
+
+      * Cosine decay (W <= iteration < T): with
+        progress = (iteration - W) / (T - W)  in [0, 1):
+            lr = floor + (base - floor) * 0.5 * (1 + cos(pi * progress))
+        At progress=0 this is `base`; the cosine eases slowly at
+        first, fastest in the middle, and flattens out near the floor
+        at the end — gentle final convergence instead of bouncing
+        around the minimum at a constant LR.
+
+      * Final iteration (iteration >= T): lr = floor exactly.
+
+    The result is clamped to [floor, base] to guard against floating
+    point dust. Short runs are safe: W is capped at T (see
+    calculate_warmup_iterations), and T=0 simply returns the floor.
+
+    Args:
+        iteration: Absolute iteration (completed steps so far);
+            the LR returned is used for the NEXT optimizer step.
+        config: Schedule settings (base LR, floor, warmup fraction).
+        total_iterations: Total target iterations. Defaults to
+            config.max_iters, which train() sets to the resolved
+            total target (including on resumed runs).
+    """
+    _validate_schedule_values(config)
+    if iteration < 0:
+        raise ValueError(f"iteration must be >= 0, got {iteration}.")
+    if total_iterations is None:
+        total_iterations = config.max_iters
+    if total_iterations < 0:
+        raise ValueError(
+            f"total_iterations must be >= 0, got {total_iterations}."
+        )
+
+    base_lr = float(config.learning_rate)
+    min_lr = float(config.min_learning_rate)
+
+    if total_iterations == 0 or iteration >= total_iterations:
+        return min_lr
+
+    warmup_iterations = calculate_warmup_iterations(
+        total_iterations, config
+    )
+
+    # Phase 1: linear warmup from the floor up to the base LR
+    # (never below the configured minimum, even at iteration 0).
+    if warmup_iterations > 0 and iteration < warmup_iterations:
+        warmup_lr = min_lr + (base_lr - min_lr) * (
+            iteration + 1
+        ) / warmup_iterations
+        return max(min_lr, min(base_lr, warmup_lr))
+
+    # Phase 2: cosine decay from base to floor.
+    # (Here total > warmup is guaranteed: iteration >= warmup and
+    # iteration < total, so the denominator is >= 1.)
+    progress = (iteration - warmup_iterations) / max(
+        1, total_iterations - warmup_iterations
+    )
+    cosine_factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+    learning_rate = min_lr + (base_lr - min_lr) * cosine_factor
+    return max(min_lr, min(base_lr, learning_rate))
+
+
+def set_learning_rate(
+    optimizer: torch.optim.Optimizer, learning_rate: float
+) -> float:
+    """Set `lr` on every optimizer param group; return it as a float."""
+    for group in optimizer.param_groups:
+        group["lr"] = learning_rate
+    return float(learning_rate)
+
+
 @torch.no_grad()  # evaluation builds no computation graph -> low memory
 def estimate_loss(
     model: nn.Module,
@@ -164,8 +317,23 @@ def save_checkpoint(
         "training_config": {
             "batch_size": config.batch_size,
             "block_size": config.block_size,
+            # max_iters is the TOTAL target iteration count.
             "max_iters": config.max_iters,
+            # learning_rate is the schedule's BASE (peak) LR — not the
+            # transient scheduled value. On resume, the base is
+            # restored from here (see train()); the optimizer state
+            # separately records the LR actually in effect.
             "learning_rate": config.learning_rate,
+            "min_learning_rate": config.min_learning_rate,
+            "warmup_fraction": config.warmup_fraction,
+            "warmup_iterations": calculate_warmup_iterations(
+                config.max_iters, config
+            ),
+            "current_learning_rate": (
+                optimizer.param_groups[0].get("lr", config.learning_rate)
+                if optimizer.param_groups
+                else config.learning_rate
+            ),
             "eval_interval": config.eval_interval,
             "eval_iters": config.eval_iters,
             "seed": config.seed,
@@ -520,21 +688,39 @@ def train(config: TrainingConfig) -> dict:
                 f"fresh optimizer."
             ) from error
 
-        # load_state_dict also restored the checkpoint's learning rate.
-        # Keep it (exact continuation) unless --learning_rate was given
-        # explicitly on the command line.
-        restored_lr = optimizer.param_groups[0].get("lr")
+        # Determine the schedule's BASE learning rate. The optimizer
+        # state we just restored also carries the LR that was in effect
+        # when the checkpoint was saved — under the schedule that is a
+        # transient value (e.g. the floor at the end of a finished
+        # cosine), NOT the base, so it must not become the new base.
+        # The base is restored from training_config["learning_rate"]
+        # (saved by save_checkpoint as the base), unless the user
+        # explicitly passed --learning_rate. The actual LR used for
+        # each step is then computed from the absolute iteration by
+        # get_learning_rate() inside the loop and written into the
+        # optimizer param groups there — the restored optimizer
+        # moments/state themselves are left completely untouched.
+        saved_base_lr = (checkpoint.get("training_config") or {}).get(
+            "learning_rate"
+        )
         if config.learning_rate_explicit:
-            for group in optimizer.param_groups:
-                group["lr"] = config.learning_rate
             print(
-                f"Learning rate overridden to {config.learning_rate} "
-                f"(checkpoint had {restored_lr})."
+                f"Base learning rate overridden to "
+                f"{config.learning_rate} (checkpoint base was "
+                f"{saved_base_lr}); schedule position still comes "
+                f"from the absolute iteration."
+            )
+        elif saved_base_lr is not None:
+            config.learning_rate = float(saved_base_lr)
+            print(
+                f"Base learning rate preserved from checkpoint: "
+                f"{saved_base_lr}"
             )
         else:
-            # Sync config for checkpoint saving/printing below.
-            config.learning_rate = restored_lr
-            print(f"Learning rate preserved from checkpoint: {restored_lr}")
+            print(
+                f"Checkpoint has no saved base learning rate; using "
+                f"config base LR {config.learning_rate}."
+            )
 
         # RNG restoration is deferred until after the resume-point
         # evaluation inside the loop (see there): the saved RNG state
@@ -559,7 +745,14 @@ def train(config: TrainingConfig) -> dict:
           f"({target_iteration - start_iteration} iterations, "
           f"batch_size={config.batch_size}, "
           f"block_size={config.block_size}, "
-          f"lr={config.learning_rate}) ...")
+          f"base_lr={config.learning_rate}) ...")
+    print(f"LR schedule: linear warmup "
+          f"{calculate_warmup_iterations(target_iteration, config)} "
+          f"iterations ({config.warmup_fraction:.0%} of target) to "
+          f"{config.learning_rate}, then cosine decay to "
+          f"{config.min_learning_rate} at iteration {target_iteration}; "
+          f"LR at start iteration = "
+          f"{get_learning_rate(start_iteration, config, target_iteration):.6f}")
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(device)
@@ -587,8 +780,14 @@ def train(config: TrainingConfig) -> dict:
 
         if is_eval_point:
             final_losses = estimate_loss(model, config, loss_fn)
+            # LR scheduled for this absolute iteration (at the final
+            # iteration this is exactly the minimum LR).
+            current_lr = get_learning_rate(
+                iteration, config, target_iteration
+            )
             print(
-                f"Iteration {iteration}/{config.max_iters} | "
+                f"Iteration {iteration}/{target_iteration} | "
+                f"LR: {current_lr:.6f} | "
                 f"Train Loss: {final_losses['train']:.4f} | "
                 f"Val Loss: {final_losses['val']:.4f}"
             )
@@ -627,6 +826,13 @@ def train(config: TrainingConfig) -> dict:
         loss = calculate_loss(model, xb, yb, loss_fn)
         optimizer.zero_grad(set_to_none=True)  # clear previous gradients
         loss.backward()                        # gradients via backprop
+        # Apply the scheduled LR for this ABSOLUTE iteration before
+        # stepping. On a resumed run this overwrites only the "lr"
+        # param-group value restored from the checkpoint — the AdamW
+        # moment state itself is preserved untouched.
+        set_learning_rate(
+            optimizer, get_learning_rate(iteration, config, target_iteration)
+        )
         optimizer.step()                       # AdamW parameter update
 
     elapsed_seconds = time.time() - start_time
@@ -663,6 +869,15 @@ def train(config: TrainingConfig) -> dict:
         "target_iteration": target_iteration,
         "additional_iterations": target_iteration - start_iteration,
         "resume_from": str(resume_path) if resume_path else None,
+        "base_learning_rate": config.learning_rate,
+        "min_learning_rate": config.min_learning_rate,
+        "warmup_fraction": config.warmup_fraction,
+        "warmup_iterations": calculate_warmup_iterations(
+            target_iteration, config
+        ),
+        "final_learning_rate": get_learning_rate(
+            target_iteration, config, target_iteration
+        ),
         "final_losses": final_losses,
         "elapsed_seconds": elapsed_seconds,
         "peak_gpu_memory_mb": peak_memory_mb,
@@ -721,9 +936,20 @@ def parse_args() -> TrainingConfig:
     )
     parser.add_argument(
         "--learning_rate", type=float, default=None,
-        help="AdamW learning rate (default: 0.0003). On resume, the "
-             "checkpoint's learning rate is preserved unless this "
-             "flag is given explicitly.",
+        help="AdamW BASE (peak) learning rate for the warmup -> "
+             "cosine schedule (default: 0.0003). On resume, the "
+             "checkpoint's base learning rate is preserved unless "
+             "this flag is given explicitly.",
+    )
+    parser.add_argument(
+        "--min_learning_rate", type=float, default=None,
+        help="Cosine-decay floor learning rate (default: 0.00003, "
+             "must be <= the base learning rate).",
+    )
+    parser.add_argument(
+        "--warmup_fraction", type=float, default=None,
+        help="Fraction of the total target iterations used for "
+             "linear warmup (default: 0.05). Must be in [0, 1).",
     )
     args = parser.parse_args()
 
@@ -742,9 +968,13 @@ def parse_args() -> TrainingConfig:
         config.eval_iters = args.eval_iters
     if args.learning_rate is not None:
         config.learning_rate = args.learning_rate
-        # Remember this was explicit: on resume it overrides the LR
-        # stored inside the checkpoint's optimizer state.
+        # Remember this was explicit: on resume it overrides the BASE
+        # learning rate stored in the checkpoint's training_config.
         config.learning_rate_explicit = True
+    if args.min_learning_rate is not None:
+        config.min_learning_rate = args.min_learning_rate
+    if args.warmup_fraction is not None:
+        config.warmup_fraction = args.warmup_fraction
     return config
 
 

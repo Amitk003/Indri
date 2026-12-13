@@ -24,7 +24,19 @@ class TrainingConfig:
             sequence. Must match ``dataset.batch_size`` /
             ``dataset.block_size`` (validated in train.py).
         max_iters: Number of optimizer steps (training iterations).
-        learning_rate: AdamW learning rate.
+        learning_rate: AdamW BASE (peak) learning rate for the
+            warmup -> cosine-decay schedule (see src/train.py
+            get_learning_rate). The actual LR at any iteration is
+            computed from this base value; the saved
+            training_config["learning_rate"] is this base, not the
+            transient scheduled value.
+        min_learning_rate: Floor of the cosine decay (default 3e-5,
+            i.e. 10% of the default base LR). Must be <= learning_rate.
+        warmup_fraction: Fraction of the total target iterations used
+            for linear warmup (default 0.05 = 5%). The warmup length in
+            iterations is derived per run as
+            max(1, int(total * warmup_fraction)) capped at total, so
+            very short runs still behave sensibly.
         eval_interval: Evaluate (and save a periodic checkpoint)
             every this many iterations. Iteration 0 and the final
             iteration are always evaluated too.
@@ -57,7 +69,9 @@ class TrainingConfig:
 
     # Training loop
     max_iters: int = 3000
-    learning_rate: float = 0.0003  # 3e-4, AdamW default-ish for GPTs
+    learning_rate: float = 0.0003  # base/peak LR for the schedule
+    min_learning_rate: float = 0.00003  # cosine-decay floor (base / 10)
+    warmup_fraction: float = 0.05  # linear warmup over first 5% of steps
     eval_interval: int = 300
     eval_iters: int = 50
     seed: int = 42
@@ -106,6 +120,23 @@ class TrainingConfig:
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError(
                 f"dropout must be in [0.0, 1.0), got {self.dropout}."
+            )
+        if self.min_learning_rate <= 0:
+            raise ValueError(
+                f"min_learning_rate must be positive, got "
+                f"{self.min_learning_rate}."
+            )
+        if self.min_learning_rate > self.learning_rate:
+            raise ValueError(
+                f"min_learning_rate ({self.min_learning_rate}) must be "
+                f"<= learning_rate/base ({self.learning_rate}): the "
+                f"cosine decay goes from the base down to the minimum."
+            )
+        if not 0.0 <= self.warmup_fraction < 1.0:
+            raise ValueError(
+                f"warmup_fraction must be in [0.0, 1.0), got "
+                f"{self.warmup_fraction} (0 = no warmup; 1 would leave "
+                f"no steps for cosine decay)."
             )
         if self.additional_iters is not None and self.additional_iters <= 0:
             raise ValueError(
