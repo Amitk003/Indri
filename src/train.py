@@ -51,7 +51,10 @@ How this module reuses the existing components (nothing is rewritten):
   * Checkpoints (model + optimizer state, iteration, model/training
     configuration, and vocabulary info for rebuilding the tokenizer)
     are saved periodically during training and finally to
-    ``checkpoints/indri_final.pt``.
+    ``checkpoints/indri_final.pt``. Separately, whenever an evaluation
+    achieves a strictly lower validation loss than any before it, the
+    best checkpoint is (atomically) rewritten at
+    ``checkpoints/indri_best.pt`` (see --best_checkpoint).
 
 FP32 throughout (no mixed precision yet), per the project plan.
 """
@@ -83,6 +86,8 @@ FINAL_CHECKPOINT_PATH = CHECKPOINT_DIR / "indri_final.pt"
 # Resumed runs write here by default so the checkpoint they loaded
 # from is never overwritten.
 RESUMED_FINAL_CHECKPOINT_PATH = CHECKPOINT_DIR / "indri_resumed_final.pt"
+# Best-validation checkpoint: rewritten only on strict improvement.
+BEST_CHECKPOINT_PATH = CHECKPOINT_DIR / "indri_best.pt"
 
 
 def calculate_loss(
@@ -330,6 +335,64 @@ def estimate_loss(
     return losses
 
 
+def is_new_best(
+    val_loss: float, best_val_loss: float | None
+) -> bool:
+    """True iff `val_loss` strictly improves on the historical best.
+
+    The first finite validation result always counts as best
+    (best_val_loss is None). Equal losses do NOT replace the best —
+    the earlier checkpoint is kept — and non-finite losses
+    (NaN/inf from a diverged run) never count as improvements.
+    """
+    if val_loss is None or not math.isfinite(val_loss):
+        return False
+    return best_val_loss is None or val_loss < best_val_loss
+
+
+def read_best_from_checkpoint(
+    checkpoint: dict,
+) -> tuple[float | None, int | None]:
+    """Extract (best_val_loss, best_iteration) from a checkpoint.
+
+    Older checkpoints (saved before best-checkpoint support) have no
+    such keys: return (None, None) so the next evaluation simply
+    establishes a fresh best — the source checkpoint's own losses are
+    deliberately NOT treated as a historical best, since it may not
+    be the best model. Malformed values are likewise ignored with a
+    note rather than crashing the resume.
+    """
+    best_val_loss = checkpoint.get("best_val_loss")
+    best_iteration = checkpoint.get("best_iteration")
+
+    valid_val = (
+        isinstance(best_val_loss, (int, float))
+        and not isinstance(best_val_loss, bool)
+        and math.isfinite(float(best_val_loss))
+    )
+    valid_iter = (
+        isinstance(best_iteration, int)
+        and not isinstance(best_iteration, bool)
+        and best_iteration >= 0
+    )
+    if best_val_loss is None and best_iteration is None:
+        print(
+            "Note: checkpoint has no best-validation metadata "
+            "(older version); the historical best starts fresh "
+            "from this run's first evaluation."
+        )
+        return None, None
+    if not (valid_val and valid_iter):
+        print(
+            f"Warning: checkpoint best-validation metadata is "
+            f"malformed (best_val_loss={best_val_loss!r}, "
+            f"best_iteration={best_iteration!r}); ignoring it and "
+            f"starting the best tracker fresh."
+        )
+        return None, None
+    return float(best_val_loss), int(best_iteration)
+
+
 def save_checkpoint(
     path: Path,
     model: nn.Module,
@@ -337,6 +400,8 @@ def save_checkpoint(
     iteration: int,
     config: TrainingConfig,
     losses: dict[str, float] | None = None,
+    best_val_loss: float | None = None,
+    best_iteration: int | None = None,
 ) -> Path:
     """Save a checkpoint with everything needed to resume/rebuild later.
 
@@ -345,6 +410,12 @@ def save_checkpoint(
     the model and training configuration, and the vocabulary
     information (the sorted character list plus stoi/itos maps) needed
     to reconstruct an identical tokenizer for generation.
+
+    Every save also records this evaluation's train/val losses
+    (``losses`` plus flat ``train_loss``/``val_loss`` keys) and the
+    historical best-validation state (``best_val_loss`` /
+    ``best_iteration``), so ANY checkpoint (periodic, best, or final)
+    can seed a resumed run's best tracker correctly.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -380,6 +451,7 @@ def save_checkpoint(
             "seed": config.seed,
             "resume_from": config.resume_from,
             "additional_iters": config.additional_iters,
+            "best_checkpoint": config.best_checkpoint,
         },
         # RNG states, so a resumed run can reproduce the exact batch
         # sampling / dropout sequence of an uninterrupted run.
@@ -400,6 +472,13 @@ def save_checkpoint(
         "stoi": dict(dataset.tokenizer.stoi),
         "itos": dict(dataset.tokenizer.itos),
         "losses": losses,
+        # Flat copies of this evaluation's losses (generation and
+        # tooling can read these without unpacking `losses`).
+        "train_loss": losses["train"] if losses else None,
+        "val_loss": losses["val"] if losses else None,
+        # Historical best-validation state at save time.
+        "best_val_loss": best_val_loss,
+        "best_iteration": best_iteration,
     }
     # Atomic write: save to a temporary sibling file, then rename over
     # the target. A crash/power loss mid-save therefore cannot corrupt
@@ -666,6 +745,29 @@ def train(config: TrainingConfig) -> dict:
     else:
         output_checkpoint_path = FINAL_CHECKPOINT_PATH
 
+    # Best-validation checkpoint output (separate from the final
+    # output, so the final save can never clobber the best model).
+    best_checkpoint_path = (
+        _resolve_path(config.best_checkpoint)
+        if config.best_checkpoint
+        else BEST_CHECKPOINT_PATH
+    )
+    if best_checkpoint_path.resolve() == output_checkpoint_path.resolve():
+        raise ValueError(
+            f"Best checkpoint ({best_checkpoint_path}) is the same file "
+            f"as the final output checkpoint "
+            f"({output_checkpoint_path}). Choose a different "
+            f"--best_checkpoint so the best model is not overwritten "
+            f"by the final save."
+        )
+
+    # Historical best-validation tracker. Fresh runs start empty; a
+    # resumed run seeds it from the source checkpoint's saved
+    # best_val_loss/best_iteration when available (see below) — never
+    # by assuming the source checkpoint is itself the best model.
+    best_val_loss: float | None = None
+    best_iteration: int | None = None
+
     if config.resume_from:
         resume_path = _resolve_path(config.resume_from)
         if output_checkpoint_path.resolve() == resume_path.resolve():
@@ -680,6 +782,16 @@ def train(config: TrainingConfig) -> dict:
         checkpoint = load_resume_checkpoint(resume_path, device)
         _validate_resume_compatibility(config, checkpoint)
         start_iteration = checkpoint["iteration"]
+        # Preserve the historical best (if the checkpoint carries one):
+        # it is only replaced by a strictly lower future val loss.
+        best_val_loss, best_iteration = read_best_from_checkpoint(
+            checkpoint
+        )
+        if best_val_loss is not None:
+            print(
+                f"Historical best val loss: {best_val_loss:.4f} "
+                f"at iteration {best_iteration} (from checkpoint)"
+            )
 
         # max_iters is ALWAYS the total target iteration. With
         # --additional_iters, the target is start + additional instead.
@@ -795,6 +907,8 @@ def train(config: TrainingConfig) -> dict:
           f"{config.min_learning_rate} at iteration {target_iteration}; "
           f"LR at start iteration = "
           f"{get_learning_rate(start_iteration, config, target_iteration):.6f}")
+    print(f"Best checkpoint will be saved to: {best_checkpoint_path} "
+          f"(only on strict val-loss improvement)")
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(device)
@@ -866,6 +980,25 @@ def train(config: TrainingConfig) -> dict:
             grad_norm_sum = 0.0
             grad_norm_steps = 0
             grad_clipped_steps = 0
+            # Best-validation checkpoint: only a STRICT improvement
+            # replaces it (equal losses keep the earlier model). The
+            # save uses the same atomic save_checkpoint as every other
+            # checkpoint, and records the new best value/iteration so
+            # any later checkpoint can seed a resumed run's tracker.
+            if is_new_best(final_losses["val"], best_val_loss):
+                best_val_loss = final_losses["val"]
+                best_iteration = iteration
+                save_checkpoint(
+                    best_checkpoint_path, model, optimizer, iteration,
+                    config, losses=final_losses,
+                    best_val_loss=best_val_loss,
+                    best_iteration=best_iteration,
+                )
+                print(
+                    f"  New best checkpoint saved: "
+                    f"{best_checkpoint_path} (iteration {iteration}, "
+                    f"val loss {best_val_loss:.4f})"
+                )
             # Periodic checkpoint at intermediate eval points, so a
             # crash/interruption doesn't lose all training progress.
             # strictly after the start iteration: on a resumed run the
@@ -880,6 +1013,8 @@ def train(config: TrainingConfig) -> dict:
                 save_checkpoint(
                     periodic_path, model, optimizer, iteration, config,
                     losses=final_losses,
+                    best_val_loss=best_val_loss,
+                    best_iteration=best_iteration,
                 )
                 print(f"  Saved periodic checkpoint: {periodic_path}")
 
@@ -927,6 +1062,8 @@ def train(config: TrainingConfig) -> dict:
     save_checkpoint(
         output_checkpoint_path, model, optimizer, target_iteration,
         config, losses=final_losses,
+        best_val_loss=best_val_loss,
+        best_iteration=best_iteration,
     )
 
     # --- Final summary -----------------------------------------------------
@@ -937,6 +1074,12 @@ def train(config: TrainingConfig) -> dict:
         print(f"Final Train Loss: {final_losses['train']:.4f}")
         print(f"Final Val Loss:   {final_losses['val']:.4f}")
     print(f"Final checkpoint saved to: {output_checkpoint_path}")
+    if best_val_loss is not None:
+        print(f"Best Val Loss:    {best_val_loss:.4f} "
+              f"(at iteration {best_iteration})")
+    else:
+        print("Best Val Loss:    n/a (no finite validation loss seen)")
+    print(f"Best checkpoint:  {best_checkpoint_path}")
 
     peak_memory_mb: float | None = None
     if torch.cuda.is_available():
@@ -966,6 +1109,9 @@ def train(config: TrainingConfig) -> dict:
         "last_interval_grad_norm_avg": last_interval_grad_norm_avg,
         "last_interval_grad_steps": last_interval_grad_steps,
         "last_interval_clipped_steps": last_interval_clipped_steps,
+        "best_val_loss": best_val_loss,
+        "best_iteration": best_iteration,
+        "best_checkpoint_path": str(best_checkpoint_path),
         "final_losses": final_losses,
         "elapsed_seconds": elapsed_seconds,
         "peak_gpu_memory_mb": peak_memory_mb,
@@ -1013,6 +1159,13 @@ def parse_args() -> TrainingConfig:
              "resumed run never overwrites its source checkpoint.",
     )
     parser.add_argument(
+        "--best_checkpoint", type=str, default=None, metavar="PATH",
+        help="Best-validation checkpoint output path (default: "
+             "checkpoints/indri_best.pt). Rewritten only when an "
+             "evaluation achieves a strictly lower validation loss. "
+             "Must differ from the final output checkpoint.",
+    )
+    parser.add_argument(
         "--eval_interval", type=int, default=None,
         help="Evaluate (and save a periodic checkpoint) every N "
              "iterations (default: 300).",
@@ -1056,6 +1209,8 @@ def parse_args() -> TrainingConfig:
         config.resume_from = args.resume
     if args.output_checkpoint is not None:
         config.output_checkpoint = args.output_checkpoint
+    if args.best_checkpoint is not None:
+        config.best_checkpoint = args.best_checkpoint
     if args.eval_interval is not None:
         config.eval_interval = args.eval_interval
     if args.eval_iters is not None:

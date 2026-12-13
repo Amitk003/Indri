@@ -63,6 +63,10 @@ class TrainingConfig:
             Defaults to checkpoints/indri_final.pt for fresh runs and
             checkpoints/indri_resumed_final.pt for resumed runs, so a
             resumed run never overwrites its source checkpoint.
+        best_checkpoint: Optional best-validation checkpoint output
+            path. Defaults to checkpoints/indri_best.pt. This file is
+            rewritten only when an evaluation achieves a strictly
+            lower validation loss than every previous evaluation.
         learning_rate_explicit: Internal flag set by the CLI parser
             when --learning_rate was passed explicitly. On resume the
             checkpoint's optimizer LR is preserved unless this is True.
@@ -95,6 +99,7 @@ class TrainingConfig:
     resume_from: str | None = None
     additional_iters: int | None = None
     output_checkpoint: str | None = None
+    best_checkpoint: str | None = None
     learning_rate_explicit: bool = False
 
     def validate(self) -> None:
@@ -167,6 +172,13 @@ class TrainingConfig:
         ):
             raise ValueError(
                 "output_checkpoint must be a non-empty path when set."
+            )
+        if (
+            self.best_checkpoint is not None
+            and not str(self.best_checkpoint).strip()
+        ):
+            raise ValueError(
+                "best_checkpoint must be a non-empty path when set."
             )
 
     def model_config_dict(self) -> dict:

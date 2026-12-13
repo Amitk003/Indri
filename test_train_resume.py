@@ -81,6 +81,7 @@ def make_config(tmp: Path, name: str, **overrides) -> TrainingConfig:
         eval_interval=1,
         eval_iters=1,
         output_checkpoint=str(tmp / name),
+        best_checkpoint=str(tmp / "best.pt"),
     )
     settings.update(overrides)
     return TrainingConfig(**settings)

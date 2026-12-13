@@ -169,6 +169,7 @@ def main() -> int:
             settings = dict(
                 max_iters=2, eval_interval=1, eval_iters=1,
                 output_checkpoint=str(tmp_path / name),
+                best_checkpoint=str(tmp_path / "best.pt"),
             )
             settings.update(overrides)
             return TrainingConfig(**settings)
