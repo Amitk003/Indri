@@ -36,6 +36,19 @@ class TrainingConfig:
             batch sampling).
         vocab_size: Filled in automatically from the tokenizer at
             training time (65 for Tiny Shakespeare). Leave as None.
+        resume_from: Optional checkpoint path to resume training
+            from. None (default) = fresh training from random init.
+        additional_iters: Optional number of NEW iterations to run
+            when resuming (target = resumed iteration + this). Mutually
+            exclusive with an explicit max_iters on the CLI; when set,
+            max_iters is computed as the total target in train.py.
+        output_checkpoint: Optional final-checkpoint output path.
+            Defaults to checkpoints/indri_final.pt for fresh runs and
+            checkpoints/indri_resumed_final.pt for resumed runs, so a
+            resumed run never overwrites its source checkpoint.
+        learning_rate_explicit: Internal flag set by the CLI parser
+            when --learning_rate was passed explicitly. On resume the
+            checkpoint's optimizer LR is preserved unless this is True.
     """
 
     # Data / batching (must match src/dataset.py constants)
@@ -57,6 +70,12 @@ class TrainingConfig:
 
     # Set from the tokenizer in train.py (never hard-code it there)
     vocab_size: int | None = None
+
+    # Resumable training (all optional; None = fresh training)
+    resume_from: str | None = None
+    additional_iters: int | None = None
+    output_checkpoint: str | None = None
+    learning_rate_explicit: bool = False
 
     def validate(self) -> None:
         """Raise ValueError if any setting is unusable.
@@ -87,6 +106,26 @@ class TrainingConfig:
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError(
                 f"dropout must be in [0.0, 1.0), got {self.dropout}."
+            )
+        if self.additional_iters is not None and self.additional_iters <= 0:
+            raise ValueError(
+                f"additional_iters must be positive when set, got "
+                f"{self.additional_iters}."
+            )
+        if self.additional_iters is not None and not self.resume_from:
+            raise ValueError(
+                "additional_iters is only meaningful when resuming "
+                "(--resume): for a fresh run use max_iters as the "
+                "total iteration target."
+            )
+        if self.resume_from is not None and not str(self.resume_from).strip():
+            raise ValueError("resume_from must be a non-empty path when set.")
+        if (
+            self.output_checkpoint is not None
+            and not str(self.output_checkpoint).strip()
+        ):
+            raise ValueError(
+                "output_checkpoint must be a non-empty path when set."
             )
 
     def model_config_dict(self) -> dict:

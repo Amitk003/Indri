@@ -8,6 +8,19 @@ Run a short smoke test (20 iterations) with:
 
     uv run python -m src.train --max_iters 20
 
+Resume training from a checkpoint (weights, optimizer state, RNG
+state and iteration are all restored). ``--max_iters`` always means
+the TOTAL target iteration; ``--additional_iters`` instead means
+"train N more iterations":
+
+    uv run python -m src.train --resume --max_iters 6000
+    uv run python -m src.train --resume checkpoints/indri_iter_0300.pt \
+        --additional_iters 500
+
+A resumed run never overwrites its source checkpoint: it first makes
+a backup copy, and its final checkpoint defaults to the separate
+``checkpoints/indri_resumed_final.pt`` (see --output_checkpoint).
+
 How this module reuses the existing components (nothing is rewritten):
 
   * Importing ``src/dataset.py`` performs workflow steps 1-4 exactly
@@ -36,6 +49,7 @@ FP32 throughout (no mixed precision yet), per the project plan.
 """
 
 import argparse
+import shutil
 import time
 from pathlib import Path
 
@@ -57,6 +71,9 @@ except ImportError:  # pragma: no cover - fallback for package-style imports
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CHECKPOINT_DIR = PROJECT_ROOT / "checkpoints"
 FINAL_CHECKPOINT_PATH = CHECKPOINT_DIR / "indri_final.pt"
+# Resumed runs write here by default so the checkpoint they loaded
+# from is never overwritten.
+RESUMED_FINAL_CHECKPOINT_PATH = CHECKPOINT_DIR / "indri_resumed_final.pt"
 
 
 def calculate_loss(
@@ -137,7 +154,7 @@ def save_checkpoint(
     information (the sorted character list plus stoi/itos maps) needed
     to reconstruct an identical tokenizer for generation.
     """
-    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
 
     checkpoint = {
         "model_state_dict": model.state_dict(),
@@ -152,6 +169,20 @@ def save_checkpoint(
             "eval_interval": config.eval_interval,
             "eval_iters": config.eval_iters,
             "seed": config.seed,
+            "resume_from": config.resume_from,
+            "additional_iters": config.additional_iters,
+        },
+        # RNG states, so a resumed run can reproduce the exact batch
+        # sampling / dropout sequence of an uninterrupted run.
+        # (Added for resumable training; older checkpoints without
+        # this key still load — see load_resume_checkpoint.)
+        "rng_state": {
+            "cpu": torch.get_rng_state(),
+            "cuda": (
+                torch.cuda.get_rng_state_all()
+                if torch.cuda.is_available()
+                else None
+            ),
         },
         # Vocabulary info: `vocab` alone suffices to rebuild the
         # tokenizer (CharacterTokenizer("".join(vocab)) reproduces the
@@ -161,8 +192,224 @@ def save_checkpoint(
         "itos": dict(dataset.tokenizer.itos),
         "losses": losses,
     }
-    torch.save(checkpoint, path)
+    # Atomic write: save to a temporary sibling file, then rename over
+    # the target. A crash/power loss mid-save therefore cannot corrupt
+    # the previous good checkpoint at `path`.
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    try:
+        torch.save(checkpoint, tmp_path)
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return path
+
+
+def _resolve_path(raw_path: str | Path) -> Path:
+    """Resolve a user-supplied checkpoint path to an absolute Path.
+
+    Absolute paths are used as-is. Relative paths are first looked up
+    relative to the current working directory (the usual case when
+    running from the project root), falling back to the project root
+    so `checkpoints/...` also works from elsewhere.
+    """
+    path = Path(raw_path).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    cwd_candidate = (Path.cwd() / path).resolve()
+    if cwd_candidate.exists():
+        return cwd_candidate
+    return (PROJECT_ROOT / path).resolve()
+
+
+def load_resume_checkpoint(path: Path, device: torch.device) -> dict:
+    """Load and minimally validate a checkpoint for resuming.
+
+    Raises:
+        FileNotFoundError: If the checkpoint file does not exist.
+        ValueError: If required keys are missing/invalid — notably a
+            missing ``optimizer_state_dict`` or ``iteration`` is a
+            hard error: resuming must never silently discard the
+            optimizer's learned state or guess where training stopped.
+    """
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Resume checkpoint not found: {path}. Train first "
+            f"(uv run python -m src.train) or pass an existing "
+            f"checkpoint with --resume <path>."
+        )
+
+    # weights_only=False is required because a full training checkpoint
+    # contains Python config dicts etc., not just tensors. Only ever
+    # load checkpoints you produced yourself with src/train.py.
+    # map_location puts every saved tensor on the target device.
+    checkpoint = torch.load(path, map_location=device, weights_only=False)
+
+    if not isinstance(checkpoint, dict):
+        raise ValueError(
+            f"Checkpoint {path} does not contain a checkpoint dict "
+            f"(got {type(checkpoint).__name__})."
+        )
+
+    required_keys = (
+        "model_state_dict",
+        "optimizer_state_dict",
+        "iteration",
+        "model_config",
+        "vocab",
+        "stoi",
+        "itos",
+    )
+    missing = [key for key in required_keys if key not in checkpoint]
+    if missing:
+        raise ValueError(
+            f"Checkpoint {path} is missing required key(s): "
+            f"{', '.join(missing)}. Found keys: "
+            f"{sorted(checkpoint.keys())}. Refusing to resume from "
+            f"an incomplete checkpoint (optimizer state and iteration "
+            f"are never silently discarded or guessed)."
+        )
+
+    iteration = checkpoint["iteration"]
+    if isinstance(iteration, bool) or not isinstance(iteration, int):
+        raise ValueError(
+            f"Checkpoint 'iteration' must be an int (completed steps), "
+            f"got {iteration!r}."
+        )
+    if iteration < 0:
+        raise ValueError(
+            f"Checkpoint 'iteration' must be >= 0, got {iteration}."
+        )
+
+    optimizer_state = checkpoint["optimizer_state_dict"]
+    if (
+        not isinstance(optimizer_state, dict)
+        or not optimizer_state.get("state")
+    ):
+        raise ValueError(
+            f"Checkpoint {path} has an empty/missing optimizer state. "
+            f"Refusing to resume with a fresh optimizer, which would "
+            f"silently discard the trained AdamW moments."
+        )
+    return checkpoint
+
+
+def _validate_resume_compatibility(
+    config: TrainingConfig, checkpoint: dict
+) -> None:
+    """Check the checkpoint matches the requested configuration/tokenizer.
+
+    Shape-defining architecture fields must match the config exactly;
+    a dropout difference only warns (dropout owns no parameters, so
+    resuming with a different dropout is safe). The saved vocabulary
+    mappings must exactly equal the live dataset tokenizer's — old
+    weights under a different character mapping would be meaningless.
+    """
+    saved_model_config = checkpoint.get("model_config") or {}
+    desired_model_config = config.model_config_dict()
+
+    shape_fields = (
+        "vocab_size",
+        "embedding_dim",
+        "block_size",
+        "num_heads",
+        "num_layers",
+    )
+    mismatches = [
+        f"{field}: config={desired_model_config.get(field)!r} "
+        f"checkpoint={saved_model_config.get(field)!r}"
+        for field in shape_fields
+        if desired_model_config.get(field) != saved_model_config.get(field)
+    ]
+    if mismatches:
+        raise ValueError(
+            "Checkpoint architecture is incompatible with the "
+            "requested configuration — refusing to resume:\n  "
+            + "\n  ".join(mismatches)
+            + "\nResume with the original architecture or start a "
+            "fresh training run."
+        )
+
+    if desired_model_config.get("dropout") != saved_model_config.get("dropout"):
+        print(
+            f"Warning: dropout differs (config="
+            f"{desired_model_config.get('dropout')}, checkpoint="
+            f"{saved_model_config.get('dropout')}); continuing with "
+            f"the config value (dropout owns no parameters)."
+        )
+
+    if list(checkpoint["vocab"]) != list(dataset.tokenizer.vocab):
+        raise ValueError(
+            "Checkpoint vocabulary does not match the dataset "
+            "tokenizer's vocabulary — refusing to resume under a "
+            "different character mapping."
+        )
+    if checkpoint["stoi"] != dataset.tokenizer.stoi:
+        raise ValueError(
+            "Checkpoint stoi mapping does not match the dataset "
+            "tokenizer's stoi — refusing to resume under a different "
+            "character-to-ID mapping."
+        )
+    if checkpoint["itos"] != dataset.tokenizer.itos:
+        raise ValueError(
+            "Checkpoint itos mapping does not match the dataset "
+            "tokenizer's itos — refusing to resume under a different "
+            "ID-to-character mapping."
+        )
+
+
+def _backup_checkpoint(source_path: Path, iteration: int) -> Path:
+    """Copy a resume source checkpoint to a backup file (once).
+
+    The backup is `<stem>_backup_iter<iteration>.pt` next to the
+    source. An existing backup is never overwritten.
+    """
+    backup_path = source_path.with_name(
+        f"{source_path.stem}_backup_iter{iteration}.pt"
+    )
+    if backup_path.exists():
+        print(f"Checkpoint backup already exists, keeping it: {backup_path}")
+        return backup_path
+    shutil.copy2(source_path, backup_path)
+    print(f"Backed up resume checkpoint to: {backup_path}")
+    return backup_path
+
+
+def _restore_rng_state(checkpoint: dict) -> None:
+    """Restore RNG states saved by save_checkpoint, if present.
+
+    Older checkpoints (saved before RNG-state support) simply restart
+    sampling from config.seed — training continues correctly, just not
+    bit-identical to an uninterrupted run.
+    """
+    rng_state = checkpoint.get("rng_state")
+    if not rng_state:
+        print(
+            "Note: checkpoint has no RNG state (saved by an older "
+            "version); batch sampling restarts from the configured seed."
+        )
+        return
+    try:
+        if rng_state.get("cpu") is not None:
+            # The checkpoint was loaded with map_location=device, which
+            # also moved this CPU ByteTensor onto the GPU — the CPU RNG
+            # requires it back on the CPU.
+            cpu_state = rng_state["cpu"]
+            if torch.is_tensor(cpu_state):
+                cpu_state = cpu_state.cpu()
+            torch.set_rng_state(cpu_state)
+        if rng_state.get("cuda") is not None and torch.cuda.is_available():
+            # Same map_location subtlety: CUDA RNG states are CPU
+            # ByteTensors too (PyTorch copies them to the device).
+            cuda_states = [
+                state.cpu() if torch.is_tensor(state) else state
+                for state in rng_state["cuda"]
+            ]
+            torch.cuda.set_rng_state_all(cuda_states)
+    except (RuntimeError, TypeError, ValueError) as error:
+        raise ValueError(
+            f"Could not restore RNG state from checkpoint: {error}"
+        ) from error
 
 
 def train(config: TrainingConfig) -> dict:
@@ -186,12 +433,66 @@ def train(config: TrainingConfig) -> dict:
         )
 
     # Reproducible model initialisation and batch sampling.
+    # (On resume, saved RNG state — if present — is restored after the
+    # model is built, superseding this seed for exact continuation.)
     torch.manual_seed(config.seed)
 
     # Use the tokenizer's ACTUAL vocabulary size (65), not a hard-coded
     # number, and dataset's device (cuda:0 when CUDA is available).
     config.vocab_size = dataset.tokenizer.vocab_size
     device = dataset.device
+
+    # --- Resolve resume source / output checkpoint paths --------------------
+    # Fresh runs keep the historical default (indri_final.pt). Resumed
+    # runs default to a SEPARATE output file so the checkpoint being
+    # resumed from is never overwritten.
+    resume_path: Path | None = None
+    checkpoint: dict | None = None
+    start_iteration = 0
+
+    if config.output_checkpoint:
+        output_checkpoint_path = _resolve_path(config.output_checkpoint)
+    elif config.resume_from:
+        output_checkpoint_path = RESUMED_FINAL_CHECKPOINT_PATH
+    else:
+        output_checkpoint_path = FINAL_CHECKPOINT_PATH
+
+    if config.resume_from:
+        resume_path = _resolve_path(config.resume_from)
+        if output_checkpoint_path.resolve() == resume_path.resolve():
+            raise ValueError(
+                f"Output checkpoint ({output_checkpoint_path}) is the "
+                f"same file as the resume source ({resume_path}). "
+                f"Refusing to overwrite the checkpoint being resumed "
+                f"from — choose a different --output_checkpoint."
+            )
+
+        # Load + validate BEFORE building/training anything.
+        checkpoint = load_resume_checkpoint(resume_path, device)
+        _validate_resume_compatibility(config, checkpoint)
+        start_iteration = checkpoint["iteration"]
+
+        # max_iters is ALWAYS the total target iteration. With
+        # --additional_iters, the target is start + additional instead.
+        if config.additional_iters is not None:
+            target_iteration = start_iteration + config.additional_iters
+        else:
+            target_iteration = config.max_iters
+        if target_iteration <= start_iteration:
+            raise ValueError(
+                f"Target iteration ({target_iteration}) must exceed the "
+                f"resumed iteration ({start_iteration}). Pass a larger "
+                f"--max_iters {start_iteration + 1}+ or "
+                f"--additional_iters N (N >= 1)."
+            )
+        # From here on, max_iters means the total target again, so
+        # saved checkpoints record the true total they trained to.
+        config.max_iters = target_iteration
+
+        # Protect the source on disk before any training/saving happens.
+        _backup_checkpoint(resume_path, start_iteration)
+
+    target_iteration = config.max_iters
 
     model = IndriGPT(**config.model_config_dict()).to(device)
     optimizer = torch.optim.AdamW(
@@ -200,14 +501,63 @@ def train(config: TrainingConfig) -> dict:
     )
     loss_fn = nn.CrossEntropyLoss()
 
+    # --- Restore trained state when resuming --------------------------------
+    if checkpoint is not None:
+        try:
+            model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        except RuntimeError as error:
+            raise ValueError(
+                f"Checkpoint model weights are incompatible with the "
+                f"requested architecture: {error}"
+            ) from error
+
+        try:
+            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        except (RuntimeError, ValueError, TypeError, KeyError) as error:
+            raise ValueError(
+                f"Could not restore optimizer state from checkpoint "
+                f"{resume_path}: {error}. Refusing to continue with a "
+                f"fresh optimizer."
+            ) from error
+
+        # load_state_dict also restored the checkpoint's learning rate.
+        # Keep it (exact continuation) unless --learning_rate was given
+        # explicitly on the command line.
+        restored_lr = optimizer.param_groups[0].get("lr")
+        if config.learning_rate_explicit:
+            for group in optimizer.param_groups:
+                group["lr"] = config.learning_rate
+            print(
+                f"Learning rate overridden to {config.learning_rate} "
+                f"(checkpoint had {restored_lr})."
+            )
+        else:
+            # Sync config for checkpoint saving/printing below.
+            config.learning_rate = restored_lr
+            print(f"Learning rate preserved from checkpoint: {restored_lr}")
+
+        # RNG restoration is deferred until after the resume-point
+        # evaluation inside the loop (see there): the saved RNG state
+        # captures the moment right after the original run's evaluation
+        # at this iteration, which is exactly where an uninterrupted
+        # run would continue stepping from.
+
+        print(
+            f"Resuming from iteration {start_iteration} "
+            f"(checkpoint: {resume_path}) -> target {target_iteration} "
+            f"({target_iteration - start_iteration} additional iterations)"
+        )
+
     print(f"Device: {device}")
     print(f"Trainable parameters: {model.count_trainable_parameters():,}")
     print(f"Dataset: {len(dataset.data):,} tokens "
           f"(train {len(dataset.train_data):,}, "
           f"val {len(dataset.val_data):,}), "
           f"vocab size {config.vocab_size}")
-    print(f"Training for {config.max_iters} iterations "
-          f"(batch_size={config.batch_size}, "
+    print(f"Training from iteration {start_iteration} to "
+          f"{target_iteration} "
+          f"({target_iteration - start_iteration} iterations, "
+          f"batch_size={config.batch_size}, "
           f"block_size={config.block_size}, "
           f"lr={config.learning_rate}) ...")
 
@@ -216,16 +566,22 @@ def train(config: TrainingConfig) -> dict:
 
     start_time = time.time()
     final_losses: dict[str, float] | None = None
+    # True while a resumed run still owes an RNG-state restore (done
+    # after the first, resume-point evaluation; see loop below).
+    rng_restore_pending = checkpoint is not None
 
     # One loop covering evaluation points and training steps.
-    # Iteration 0 and every eval_interval (plus the final iteration)
-    # trigger an evaluation; between them we take optimizer steps.
-    # With max_iters=3000 and eval_interval=300 this evaluates at
+    # The start iteration (0 fresh, or the resumed iteration), every
+    # eval_interval, and the final iteration trigger an evaluation;
+    # between them we take optimizer steps. With max_iters=3000 and
+    # eval_interval=300 a fresh run evaluates at
     # 0, 300, 600, ..., 3000 — the usual nanoGPT-style schedule.
-    for iteration in range(config.max_iters + 1):
+    # Iteration numbering is absolute, so a resumed run continues the
+    # original numbering (and evaluation cadence) instead of restarting.
+    for iteration in range(start_iteration, target_iteration + 1):
         is_eval_point = (
-            iteration == 0
-            or iteration == config.max_iters
+            iteration == start_iteration
+            or iteration == target_iteration
             or iteration % config.eval_interval == 0
         )
 
@@ -238,9 +594,14 @@ def train(config: TrainingConfig) -> dict:
             )
             # Periodic checkpoint at intermediate eval points, so a
             # crash/interruption doesn't lose all training progress.
-            if 0 < iteration < config.max_iters:
+            # strictly after the start iteration: on a resumed run the
+            # start iteration's checkpoint IS the source file, which
+            # must never be overwritten. Periodic files live next to
+            # this run's final output checkpoint.
+            if start_iteration < iteration < target_iteration:
                 periodic_path = (
-                    CHECKPOINT_DIR / f"indri_iter_{iteration:04d}.pt"
+                    output_checkpoint_path.parent
+                    / f"indri_iter_{iteration:04d}.pt"
                 )
                 save_checkpoint(
                     periodic_path, model, optimizer, iteration, config,
@@ -248,7 +609,16 @@ def train(config: TrainingConfig) -> dict:
                 )
                 print(f"  Saved periodic checkpoint: {periodic_path}")
 
-        if iteration == config.max_iters:
+            # On the first (resume-point) evaluation only: rewind the
+            # RNG to the checkpoint's saved state now that the baseline
+            # evaluation has been printed, so subsequent batch sampling
+            # and dropout draws match an uninterrupted run exactly.
+            if rng_restore_pending and iteration == start_iteration:
+                assert checkpoint is not None  # for type checkers/readers
+                _restore_rng_state(checkpoint)
+                rng_restore_pending = False
+
+        if iteration == target_iteration:
             break  # final evaluation done; training complete
 
         # --- One training step -------------------------------------------
@@ -261,9 +631,11 @@ def train(config: TrainingConfig) -> dict:
 
     elapsed_seconds = time.time() - start_time
 
-    # Final checkpoint, always at the same well-known location.
+    # Final checkpoint. Fresh runs: checkpoints/indri_final.pt (the
+    # historical location). Resumed runs: the separate output path
+    # resolved above, so the resume source is never overwritten.
     save_checkpoint(
-        FINAL_CHECKPOINT_PATH, model, optimizer, config.max_iters,
+        output_checkpoint_path, model, optimizer, target_iteration,
         config, losses=final_losses,
     )
 
@@ -274,7 +646,7 @@ def train(config: TrainingConfig) -> dict:
     if final_losses is not None:
         print(f"Final Train Loss: {final_losses['train']:.4f}")
         print(f"Final Val Loss:   {final_losses['val']:.4f}")
-    print(f"Final checkpoint saved to: {FINAL_CHECKPOINT_PATH}")
+    print(f"Final checkpoint saved to: {output_checkpoint_path}")
 
     peak_memory_mb: float | None = None
     if torch.cuda.is_available():
@@ -286,11 +658,15 @@ def train(config: TrainingConfig) -> dict:
     return {
         "device": str(device),
         "trainable_parameters": model.count_trainable_parameters(),
-        "iterations": config.max_iters,
+        "iterations": target_iteration,
+        "start_iteration": start_iteration,
+        "target_iteration": target_iteration,
+        "additional_iterations": target_iteration - start_iteration,
+        "resume_from": str(resume_path) if resume_path else None,
         "final_losses": final_losses,
         "elapsed_seconds": elapsed_seconds,
         "peak_gpu_memory_mb": peak_memory_mb,
-        "checkpoint_path": str(FINAL_CHECKPOINT_PATH),
+        "checkpoint_path": str(output_checkpoint_path),
     }
 
 
@@ -299,10 +675,39 @@ def parse_args() -> TrainingConfig:
     parser = argparse.ArgumentParser(
         description="Train the INDRI language model."
     )
-    parser.add_argument(
+    # --max_iters (TOTAL target) and --additional_iters (extra steps
+    # when resuming) are alternative ways to say where training ends;
+    # allowing both at once would be ambiguous, hence mutually exclusive.
+    target_group = parser.add_mutually_exclusive_group()
+    target_group.add_argument(
         "--max_iters", type=int, default=None,
-        help="Training iterations (default: 3000). E.g. 20 for a "
-             "short smoke test.",
+        help="TOTAL target iteration (default: 3000). For fresh runs "
+             "this is also the number of steps; when resuming it is "
+             "the absolute iteration to train until, e.g. "
+             "--resume --max_iters 6000 continues a 3000-iteration "
+             "checkpoint for 3000 more steps.",
+    )
+    target_group.add_argument(
+        "--additional_iters", type=int, default=None,
+        help="Resume-only: train this many MORE iterations beyond "
+             "the checkpoint's iteration (target = checkpoint "
+             "iteration + N). Mutually exclusive with --max_iters.",
+    )
+    parser.add_argument(
+        "--resume", type=str, nargs="?", const=str(FINAL_CHECKPOINT_PATH),
+        default=None, metavar="PATH",
+        help="Resume training from a checkpoint, restoring model "
+             "weights, optimizer state, RNG state and iteration. "
+             "PATH is optional and defaults to "
+             "checkpoints/indri_final.pt. Without --resume, training "
+             "always starts fresh from random initialization.",
+    )
+    parser.add_argument(
+        "--output_checkpoint", type=str, default=None, metavar="PATH",
+        help="Final checkpoint output path. Defaults: "
+             "checkpoints/indri_final.pt (fresh) or "
+             "checkpoints/indri_resumed_final.pt (resumed), so a "
+             "resumed run never overwrites its source checkpoint.",
     )
     parser.add_argument(
         "--eval_interval", type=int, default=None,
@@ -316,19 +721,30 @@ def parse_args() -> TrainingConfig:
     )
     parser.add_argument(
         "--learning_rate", type=float, default=None,
-        help="AdamW learning rate (default: 0.0003).",
+        help="AdamW learning rate (default: 0.0003). On resume, the "
+             "checkpoint's learning rate is preserved unless this "
+             "flag is given explicitly.",
     )
     args = parser.parse_args()
 
     config = TrainingConfig()
     if args.max_iters is not None:
         config.max_iters = args.max_iters
+    if args.additional_iters is not None:
+        config.additional_iters = args.additional_iters
+    if args.resume is not None:
+        config.resume_from = args.resume
+    if args.output_checkpoint is not None:
+        config.output_checkpoint = args.output_checkpoint
     if args.eval_interval is not None:
         config.eval_interval = args.eval_interval
     if args.eval_iters is not None:
         config.eval_iters = args.eval_iters
     if args.learning_rate is not None:
         config.learning_rate = args.learning_rate
+        # Remember this was explicit: on resume it overrides the LR
+        # stored inside the checkpoint's optimizer state.
+        config.learning_rate_explicit = True
     return config
 
 
