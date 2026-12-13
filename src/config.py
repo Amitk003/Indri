@@ -37,6 +37,11 @@ class TrainingConfig:
             iterations is derived per run as
             max(1, int(total * warmup_fraction)) capped at total, so
             very short runs still behave sensibly.
+        max_grad_norm: Global gradient-norm clipping threshold
+            (default 1.0). After backward() and before optimizer.step(),
+            all parameter gradients are scaled down proportionally if
+            their combined (global) norm exceeds this value. Must be
+            positive and finite.
         eval_interval: Evaluate (and save a periodic checkpoint)
             every this many iterations. Iteration 0 and the final
             iteration are always evaluated too.
@@ -72,6 +77,7 @@ class TrainingConfig:
     learning_rate: float = 0.0003  # base/peak LR for the schedule
     min_learning_rate: float = 0.00003  # cosine-decay floor (base / 10)
     warmup_fraction: float = 0.05  # linear warmup over first 5% of steps
+    max_grad_norm: float = 1.0  # global gradient clipping threshold
     eval_interval: int = 300
     eval_iters: int = 50
     seed: int = 42
@@ -105,6 +111,10 @@ class TrainingConfig:
             ("learning_rate", self.learning_rate, self.learning_rate > 0),
             ("eval_interval", self.eval_interval, self.eval_interval > 0),
             ("eval_iters", self.eval_iters, self.eval_iters > 0),
+            (
+                "max_grad_norm", self.max_grad_norm,
+                0 < self.max_grad_norm < float("inf"),
+            ),
             ("num_layers", self.num_layers, self.num_layers > 0),
             ("num_heads", self.num_heads, self.num_heads > 0),
             ("embedding_dim", self.embedding_dim, self.embedding_dim > 0),

@@ -35,7 +35,9 @@ How this module reuses the existing components (nothing is rewritten):
     and optimized with AdamW.
   * Each iteration: draw a training batch, forward the inputs,
     compute cross-entropy between the raw logits and the shifted
-    targets, zero gradients, backpropagate, and step the optimizer.
+    targets, zero gradients, backpropagate, clip the global gradient
+    norm to config.max_grad_norm (default 1.0), apply the scheduled
+    learning rate, and step the optimizer.
     The learning rate follows a deterministic schedule computed from
     the ABSOLUTE iteration and total target (linear warmup over the
     first warmup_fraction of steps, then cosine decay to
@@ -264,6 +266,43 @@ def set_learning_rate(
     return float(learning_rate)
 
 
+def clip_gradients(model: nn.Module, max_grad_norm: float) -> float:
+    """Clip the global norm of all model gradients in-place.
+
+    Computes the combined L2 norm of every parameter's gradient. If
+    it exceeds ``max_grad_norm``, every gradient is scaled down by
+    the same factor (max_grad_norm / total_norm) so the combined norm
+    becomes exactly ``max_grad_norm`` — direction is preserved, only
+    magnitude is capped. This prevents a single bad batch from
+    producing an enormous update that destabilizes training.
+
+    IMPORTANT: PyTorch's ``clip_grad_norm_`` returns the total norm
+    **before** clipping. That pre-clip value is what this function
+    returns (as a float), so callers can log the true gradient size
+    and detect whether clipping actually engaged
+    (``returned_norm > max_grad_norm``). After this call returns, the
+    live gradients' norm is <= max_grad_norm (up to float tolerance).
+
+    Must be called after ``loss.backward()`` and before
+    ``optimizer.step()`` — clipping after stepping would be useless,
+    since the oversized update would already have been applied.
+
+    Raises:
+        ValueError: If ``max_grad_norm`` is not positive and finite.
+    """
+    if not 0 < max_grad_norm < float("inf"):
+        raise ValueError(
+            f"max_grad_norm must be positive and finite, got "
+            f"{max_grad_norm!r}."
+        )
+    total_norm = torch.nn.utils.clip_grad_norm_(
+        model.parameters(), max_grad_norm
+    )
+    # clip_grad_norm_ returns a (scalar) tensor; convert for logging.
+    return float(total_norm.item()) if torch.is_tensor(total_norm) \
+        else float(total_norm)
+
+
 @torch.no_grad()  # evaluation builds no computation graph -> low memory
 def estimate_loss(
     model: nn.Module,
@@ -334,6 +373,8 @@ def save_checkpoint(
                 if optimizer.param_groups
                 else config.learning_rate
             ),
+            # Global gradient-norm clipping threshold actually in use.
+            "max_grad_norm": config.max_grad_norm,
             "eval_interval": config.eval_interval,
             "eval_iters": config.eval_iters,
             "seed": config.seed,
@@ -745,7 +786,8 @@ def train(config: TrainingConfig) -> dict:
           f"({target_iteration - start_iteration} iterations, "
           f"batch_size={config.batch_size}, "
           f"block_size={config.block_size}, "
-          f"base_lr={config.learning_rate}) ...")
+          f"base_lr={config.learning_rate}, "
+          f"max_grad_norm={config.max_grad_norm}) ...")
     print(f"LR schedule: linear warmup "
           f"{calculate_warmup_iterations(target_iteration, config)} "
           f"iterations ({config.warmup_fraction:.0%} of target) to "
@@ -759,6 +801,17 @@ def train(config: TrainingConfig) -> dict:
 
     start_time = time.time()
     final_losses: dict[str, float] | None = None
+    # Gradient-clipping statistics for the CURRENT eval interval:
+    # sum of pre-clip total norms, number of steps, and how many of
+    # those steps actually needed clipping. Reset after each print.
+    grad_norm_sum = 0.0
+    grad_norm_steps = 0
+    grad_clipped_steps = 0
+    # Snapshot of the most recently completed interval (for the
+    # returned summary; the live counters reset at every eval print).
+    last_interval_grad_norm_avg: float | None = None
+    last_interval_grad_steps = 0
+    last_interval_clipped_steps = 0
     # True while a resumed run still owes an RNG-state restore (done
     # after the first, resume-point evaluation; see loop below).
     rng_restore_pending = checkpoint is not None
@@ -785,12 +838,34 @@ def train(config: TrainingConfig) -> dict:
             current_lr = get_learning_rate(
                 iteration, config, target_iteration
             )
+            # Gradient-norm summary for the interval since the last
+            # evaluation: average PRE-clip norm + how often clipping
+            # engaged. (At the start iteration no steps have run yet.)
+            if grad_norm_steps > 0:
+                grad_info = (
+                    f"{grad_norm_sum / grad_norm_steps:.4f} "
+                    f"(clipped {grad_clipped_steps}/{grad_norm_steps})"
+                )
+            else:
+                grad_info = "n/a (no steps yet)"
             print(
                 f"Iteration {iteration}/{target_iteration} | "
                 f"LR: {current_lr:.6f} | "
+                f"GradNorm(avg): {grad_info} | "
                 f"Train Loss: {final_losses['train']:.4f} | "
                 f"Val Loss: {final_losses['val']:.4f}"
             )
+            # Snapshot this interval for the summary, then start a
+            # fresh interval for the next evaluation print.
+            if grad_norm_steps > 0:
+                last_interval_grad_norm_avg = (
+                    grad_norm_sum / grad_norm_steps
+                )
+                last_interval_grad_steps = grad_norm_steps
+                last_interval_clipped_steps = grad_clipped_steps
+            grad_norm_sum = 0.0
+            grad_norm_steps = 0
+            grad_clipped_steps = 0
             # Periodic checkpoint at intermediate eval points, so a
             # crash/interruption doesn't lose all training progress.
             # strictly after the start iteration: on a resumed run the
@@ -826,6 +901,15 @@ def train(config: TrainingConfig) -> dict:
         loss = calculate_loss(model, xb, yb, loss_fn)
         optimizer.zero_grad(set_to_none=True)  # clear previous gradients
         loss.backward()                        # gradients via backprop
+        # Global gradient-norm clipping: cap the combined gradient
+        # magnitude BEFORE the optimizer applies it. The returned
+        # norm is the PRE-clip total norm — used for interval logging
+        # and to detect whether clipping engaged on this step.
+        total_grad_norm = clip_gradients(model, config.max_grad_norm)
+        grad_norm_sum += total_grad_norm
+        grad_norm_steps += 1
+        if total_grad_norm > config.max_grad_norm:
+            grad_clipped_steps += 1
         # Apply the scheduled LR for this ABSOLUTE iteration before
         # stepping. On a resumed run this overwrites only the "lr"
         # param-group value restored from the checkpoint — the AdamW
@@ -878,6 +962,10 @@ def train(config: TrainingConfig) -> dict:
         "final_learning_rate": get_learning_rate(
             target_iteration, config, target_iteration
         ),
+        "max_grad_norm": config.max_grad_norm,
+        "last_interval_grad_norm_avg": last_interval_grad_norm_avg,
+        "last_interval_grad_steps": last_interval_grad_steps,
+        "last_interval_clipped_steps": last_interval_clipped_steps,
         "final_losses": final_losses,
         "elapsed_seconds": elapsed_seconds,
         "peak_gpu_memory_mb": peak_memory_mb,
@@ -951,6 +1039,12 @@ def parse_args() -> TrainingConfig:
         help="Fraction of the total target iterations used for "
              "linear warmup (default: 0.05). Must be in [0, 1).",
     )
+    parser.add_argument(
+        "--max_grad_norm", type=float, default=None,
+        help="Global gradient-norm clipping threshold (default: "
+             "1.0). Gradients are scaled down proportionally "
+             "whenever their combined norm exceeds this value.",
+    )
     args = parser.parse_args()
 
     config = TrainingConfig()
@@ -975,6 +1069,8 @@ def parse_args() -> TrainingConfig:
         config.min_learning_rate = args.min_learning_rate
     if args.warmup_fraction is not None:
         config.warmup_fraction = args.warmup_fraction
+    if args.max_grad_norm is not None:
+        config.max_grad_norm = args.max_grad_norm
     return config
 
 
